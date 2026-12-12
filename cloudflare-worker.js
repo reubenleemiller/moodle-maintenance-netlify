@@ -1,4 +1,3 @@
-
 const DEFAULT_MAINTENANCE_URL =
   "https://rmt-maintenance.netlify.app/";
 
@@ -6,18 +5,16 @@ const THANK_YOU_URL =
   "https://rmt-maintenance.netlify.app/thanks.html";
 
 const PRELOAD_PARAMETER = "__rmt_preloaded";
-const HEALTH_CHECK_PARAMETER = "__rmt_health_check";
 const MAINTENANCE_PARAMETER = "__rmt_maintenance";
 const PRELOADER_SESSION_COOKIE = "rmt_preloader_seen";
-const HEALTHY_ORIGIN_COOKIE = "rmt_origin_healthy";
-const HEALTHY_ORIGIN_TTL_SECONDS = 15 * 60;
+
 const ORIGIN_ERROR_STATUSES = new Set([
   500, 502, 503, 504,
   520, 521, 522, 523, 524, 525, 526, 527
 ]);
 
-const ORIGIN_TIMEOUT_MS = 1000;
-const MAINTENANCE_TIMEOUT_MS = 1000;
+const ORIGIN_TIMEOUT_MS = 200;
+const MAINTENANCE_TIMEOUT_MS = 500;
 
 const FALLBACK_PAGE = `<!doctype html>
 <html lang="en">
@@ -45,24 +42,21 @@ function hasCookie(request, name) {
   return request.headers
     .get("Cookie")
     ?.split(";")
-    .some((cookie) => cookie.trim().startsWith(`${name}=`)) ?? false;
+    .some((item) => item.trim().startsWith(`${name}=`)) ?? false;
 }
 
-function cookie(name, value, maxAge) {
+function cookie(name, value) {
   return [
     `${name}=${value}`,
     "Path=/",
     "Secure",
-    "SameSite=Lax",
-    ...(maxAge === undefined ? [] : [`Max-Age=${maxAge}`])
+    "SameSite=Lax"
   ].join("; ");
 }
 
 function preloaderResponse(url) {
   const destination = new URL(url);
   destination.searchParams.set(PRELOAD_PARAMETER, "1");
-  const healthCheckUrl = new URL(url);
-  healthCheckUrl.searchParams.set(HEALTH_CHECK_PARAMETER, "1");
 
   const page = `<!doctype html>
 <html lang="en">
@@ -89,19 +83,7 @@ function preloaderResponse(url) {
   </main>
   <script>
     const destination = ${JSON.stringify(destination.href)};
-    const healthCheckUrl = ${JSON.stringify(healthCheckUrl.href)};
-
-    fetch(healthCheckUrl, {
-      cache: "no-store",
-      headers: { Accept: "application/json" }
-    })
-      .then((response) => response.json())
-      .catch(() => ({ originAvailable: false }))
-      .then(({ originAvailable }) => {
-        const next = new URL(destination);
-        if (!originAvailable) next.searchParams.set(${JSON.stringify(MAINTENANCE_PARAMETER)}, "1");
-        location.replace(next);
-      });
+    setTimeout(() => location.replace(destination), 50);
   </script>
 </body>
 </html>`;
@@ -111,61 +93,46 @@ function preloaderResponse(url) {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Robots-Tag": "noindex, nofollow",
-      // No Max-Age means this cookie expires when the browser session ends.
       "Set-Cookie": cookie(PRELOADER_SESSION_COOKIE, "1")
     }
   });
 }
 
-async function healthCheckResponse(request, url) {
-  try {
-    const headers = new Headers(request.headers);
-    headers.set("Accept", "text/html");
-
-    const originResponse = await fetchWithTimeout(
-      new Request(url, { method: "GET", headers }),
-      {},
-      ORIGIN_TIMEOUT_MS
-    );
-
-    const originAvailable =
-      !ORIGIN_ERROR_STATUSES.has(originResponse.status);
-    originResponse.body?.cancel();
-
-    return Response.json({ originAvailable }, {
-      headers: {
-        "Cache-Control": "no-store",
-        ...(originAvailable
-          ? {
-              "Set-Cookie": cookie(
-                HEALTHY_ORIGIN_COOKIE,
-                "1",
-                HEALTHY_ORIGIN_TTL_SECONDS
-              )
-            }
-          : {})
-      }
-    });
-  } catch {
-    return Response.json({ originAvailable: false }, {
-      headers: { "Cache-Control": "no-store" }
-    });
-  }
-}
-
-async function fetchWithTimeout(resource, options, timeout) {
+/*
+ * Timeout covers response headers and the complete response body.
+ */
+async function fetchWithTimeout(resource, options, timeoutMs) {
   const controller = new AbortController();
+  let timer;
 
-  const timer = setTimeout(
-    () => controller.abort(),
-    timeout
-  );
+  const fetchPromise = fetch(resource, {
+    ...options,
+    signal: controller.signal
+  }).then(async (response) => {
+    const bodylessStatus = [204, 205, 304].includes(response.status);
+    const body = bodylessStatus ? null : await response.text();
+    const headers = new Headers(response.headers);
+
+    headers.delete("Content-Length");
+    headers.delete("Content-Encoding");
+    headers.delete("Transfer-Encoding");
+
+    return new Response(body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers
+    });
+  });
+
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error("Request timed out"));
+    }, timeoutMs);
+  });
 
   try {
-    return await fetch(resource, {
-      ...options,
-      signal: controller.signal
-    });
+    return await Promise.race([fetchPromise, timeoutPromise]);
   } finally {
     clearTimeout(timer);
   }
@@ -189,27 +156,34 @@ async function maintenanceResponse(
     );
 
     if (page.ok) {
-      const headers = new Headers(page.headers);
-
-      headers.set(
-        "Content-Type",
-        "text/html; charset=utf-8"
+      // Remove Netlify's injected HUD script, which otherwise resolves
+      // against the Moodle hostname and can leave a request pending.
+      const html = (await page.text()).replace(
+        /<script\b[^>]*\bsrc=["']\/\.netlify\/scripts\/hud(?:\?[^"']*)?["'][^>]*>\s*<\/script\s*>/gi,
+        ""
       );
 
+      const headers = new Headers(page.headers);
+      headers.set("Content-Type", "text/html; charset=utf-8");
       headers.set("Cache-Control", "no-store");
       headers.set("X-Robots-Tag", "noindex, nofollow");
+      headers.set(
+        "Referrer-Policy",
+        "strict-origin-when-cross-origin"
+      );
+
+      headers.delete("Content-Length");
+      headers.delete("Content-Encoding");
+      headers.delete("Transfer-Encoding");
 
       if (status === 503) {
         headers.set("Retry-After", "3600");
       }
 
-      return new Response(page.body, {
-        status,
-        headers
-      });
+      return new Response(html, { status, headers });
     }
   } catch {
-    // Netlify unavailable: use embedded fallback.
+    // Use the embedded fallback if Netlify is unavailable or too slow.
   }
 
   return new Response(FALLBACK_PAGE, {
@@ -218,9 +192,7 @@ async function maintenanceResponse(
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
       "X-Robots-Tag": "noindex, nofollow",
-      ...(status === 503
-        ? { "Retry-After": "3600" }
-        : {})
+      ...(status === 503 ? { "Retry-After": "3600" } : {})
     }
   });
 }
@@ -228,19 +200,8 @@ async function maintenanceResponse(
 export default {
   async fetch(request) {
     const url = new URL(request.url);
-    const hasShownPreloader =
-      url.searchParams.get(PRELOAD_PARAMETER) === "1";
-    const isHealthCheck =
-      url.searchParams.get(HEALTH_CHECK_PARAMETER) === "1";
-    const showMaintenance =
-      url.searchParams.get(MAINTENANCE_PARAMETER) === "1";
-    const hasSeenPreloaderThisSession =
-      hasCookie(request, PRELOADER_SESSION_COOKIE);
-    const hasRecentlyHealthyOrigin =
-      hasCookie(request, HEALTHY_ORIGIN_COOKIE);
 
-    // FormSubmit redirects here after a successful request. This is a hosted
-    // page, not a Lenovo page, so it must not wait for the Lenovo health check.
+    // FormSubmit's thank-you page is hosted separately from Moodle.
     if (
       request.method === "GET" &&
       url.pathname === "/thanks.html"
@@ -248,21 +209,28 @@ export default {
       return maintenanceResponse(THANK_YOU_URL, 200);
     }
 
-    if (isHealthCheck) {
-      url.searchParams.delete(HEALTH_CHECK_PARAMETER);
-      return healthCheckResponse(request, url);
+    /*
+     * Moodle imports, uploads, POSTs, AJAX, web services, quiz access
+     * changes, assets, and downloads pass through without this timeout.
+     */
+    if (!isDocumentRequest(request)) {
+      return fetch(request);
     }
 
-    if (
-      isDocumentRequest(request) &&
-      !hasShownPreloader &&
-      !hasSeenPreloaderThisSession &&
-      !hasRecentlyHealthyOrigin
-    ) {
+    const hasShownPreloader =
+      url.searchParams.get(PRELOAD_PARAMETER) === "1";
+
+    const hasSeenPreloaderThisSession =
+      hasCookie(request, PRELOADER_SESSION_COOKIE);
+
+    if (!hasShownPreloader && !hasSeenPreloaderThisSession) {
       return preloaderResponse(url);
     }
 
-    // The preloader marker is only for the Worker; do not send it upstream.
+    const showMaintenance =
+      url.searchParams.get(MAINTENANCE_PARAMETER) === "1";
+
+    // Worker-only parameters must not reach Moodle.
     url.searchParams.delete(PRELOAD_PARAMETER);
     url.searchParams.delete(MAINTENANCE_PARAMETER);
 
@@ -271,6 +239,7 @@ export default {
     }
 
     try {
+      // One Moodle request for this document navigation.
       const originResponse = await fetchWithTimeout(
         new Request(url, request),
         {},
