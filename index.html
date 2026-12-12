@@ -102,18 +102,36 @@
         }
       );
 
-      if (!response.ok) {
-        throw new Error("FormSubmit rejected the request");
+      let result;
+      try {
+        result = await response.json();
+      } catch {
+        throw new Error("FormSubmit returned an unreadable response.");
+      }
+
+      const accepted =
+        result.success === true ||
+        result.success === "true";
+
+      if (!response.ok || !accepted) {
+        throw new Error(
+          result.message || "FormSubmit did not accept the request."
+        );
       }
 
       location.replace(nextUrl);
-    } catch {
+    } catch (error) {
       submitOverlay.hidden = true;
       submitButton.classList.remove("is-submitting");
       submitButton.disabled = false;
       submitButton.removeAttribute("aria-busy");
       accessForm.dataset.submitting = "false";
-      alert("Unable to send your request. Please try again.");
+
+      alert(
+        error instanceof Error
+          ? error.message
+          : "Unable to send your request. Please try again."
+      );
     }
   });
 </script>
