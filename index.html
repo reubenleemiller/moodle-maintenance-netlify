@@ -98,7 +98,8 @@
         {
           method: "POST",
           body: new FormData(accessForm),
-          headers: { Accept: "application/json" }
+          headers: { Accept: "application/json" },
+          referrerPolicy: "strict-origin-when-cross-origin"
         }
       );
 
