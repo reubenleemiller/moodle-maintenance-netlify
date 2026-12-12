@@ -72,21 +72,50 @@
       </div>
     </div>
     <script>
-      const accessForm = document.querySelector("#portal-access-request");
-      const submitOverlay = document.querySelector("#submit-overlay");
-      accessForm.querySelector('[name="_next"]').value = new URL("/thanks.html", window.location.origin).href;
-      accessForm.querySelector('[name="_url"]').value = window.location.href;
-      accessForm.addEventListener("submit", (event) => {
-        if (accessForm.dataset.submitting === "true") return;
-        event.preventDefault();
-        accessForm.dataset.submitting = "true";
-        const submitButton = accessForm.querySelector('button[type="submit"]');
-        submitButton.classList.add("is-submitting");
-        submitButton.disabled = true;
-        submitButton.setAttribute("aria-busy", "true");
-        submitOverlay.hidden = false;
-        requestAnimationFrame(() => setTimeout(() => accessForm.submit(), 80));
-      });
-    </script>
+  const accessForm = document.querySelector("#portal-access-request");
+  const submitOverlay = document.querySelector("#submit-overlay");
+  const nextUrl = new URL("/thanks.html", window.location.origin).href;
+
+  accessForm.querySelector('[name="_next"]').value = nextUrl;
+  accessForm.querySelector('[name="_url"]').value = window.location.href;
+
+  accessForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+
+    if (accessForm.dataset.submitting === "true") return;
+
+    accessForm.dataset.submitting = "true";
+
+    const submitButton = accessForm.querySelector('button[type="submit"]');
+    submitButton.classList.add("is-submitting");
+    submitButton.disabled = true;
+    submitButton.setAttribute("aria-busy", "true");
+    submitOverlay.hidden = false;
+
+    try {
+      const response = await fetch(
+        "https://formsubmit.co/ajax/reuben.miller@wolfcreek.ab.ca",
+        {
+          method: "POST",
+          body: new FormData(accessForm),
+          headers: { Accept: "application/json" }
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error("FormSubmit rejected the request");
+      }
+
+      location.replace(nextUrl);
+    } catch {
+      submitOverlay.hidden = true;
+      submitButton.classList.remove("is-submitting");
+      submitButton.disabled = false;
+      submitButton.removeAttribute("aria-busy");
+      accessForm.dataset.submitting = "false";
+      alert("Unable to send your request. Please try again.");
+    }
+  });
+</script>
   </body>
 </html>
