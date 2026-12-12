@@ -5,6 +5,7 @@ const THANK_YOU_URL =
   "https://rmt-maintenance.netlify.app/thanks.html";
 
 const PRELOAD_PARAMETER = "__rmt_preloaded";
+const HEALTH_CHECK_PARAMETER = "__rmt_health_check";
 const MAINTENANCE_PARAMETER = "__rmt_maintenance";
 const PRELOADER_SESSION_COOKIE = "rmt_preloader_seen";
 
@@ -13,7 +14,7 @@ const ORIGIN_ERROR_STATUSES = new Set([
   520, 521, 522, 523, 524, 525, 526, 527
 ]);
 
-const ORIGIN_TIMEOUT_MS = 200;
+const HEALTH_CHECK_TIMEOUT_MS = 350;
 const MAINTENANCE_TIMEOUT_MS = 500;
 
 const FALLBACK_PAGE = `<!doctype html>
@@ -58,6 +59,9 @@ function preloaderResponse(url) {
   const destination = new URL(url);
   destination.searchParams.set(PRELOAD_PARAMETER, "1");
 
+  const healthCheckUrl = new URL(url);
+  healthCheckUrl.searchParams.set(HEALTH_CHECK_PARAMETER, "1");
+
   const page = `<!doctype html>
 <html lang="en">
 <head>
@@ -83,7 +87,41 @@ function preloaderResponse(url) {
   </main>
   <script>
     const destination = ${JSON.stringify(destination.href)};
-    setTimeout(() => location.replace(destination), 50);
+    const healthCheckUrl = ${JSON.stringify(healthCheckUrl.href)};
+    const controller = new AbortController();
+    let redirected = false;
+
+    function continueToDestination(originAvailable) {
+      if (redirected) return;
+
+      redirected = true;
+      clearTimeout(watchdog);
+
+      const next = new URL(destination);
+
+      if (!originAvailable) {
+        next.searchParams.set(
+          ${JSON.stringify(MAINTENANCE_PARAMETER)},
+          "1"
+        );
+      }
+
+      location.replace(next);
+    }
+
+    const watchdog = setTimeout(() => {
+      controller.abort();
+      continueToDestination(false);
+    }, 500);
+
+    fetch(healthCheckUrl, {
+      cache: "no-store",
+      headers: { Accept: "application/json" },
+      signal: controller.signal
+    })
+      .then((response) => response.json())
+      .then(({ originAvailable }) => continueToDestination(originAvailable))
+      .catch(() => continueToDestination(false));
   </script>
 </body>
 </html>`;
@@ -98,14 +136,49 @@ function preloaderResponse(url) {
   });
 }
 
-/*
- * Timeout covers response headers and the complete response body.
- */
-async function fetchWithTimeout(resource, options, timeoutMs) {
+async function probeOrigin(url) {
+  const probeUrl = new URL(url);
+  probeUrl.pathname = "/favicon.ico";
+  probeUrl.search = "";
+  probeUrl.hash = "";
+
   const controller = new AbortController();
   let timer;
 
-  const fetchPromise = fetch(resource, {
+  const probePromise = fetch(
+    new Request(probeUrl, { method: "HEAD" }),
+    { signal: controller.signal }
+  );
+
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error("Origin health check timed out"));
+    }, HEALTH_CHECK_TIMEOUT_MS);
+  });
+
+  try {
+    const response = await Promise.race([probePromise, timeoutPromise]);
+    response.body?.cancel();
+
+    // 4xx, including a missing favicon, still proves the web server responded.
+    return !ORIGIN_ERROR_STATUSES.has(response.status);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/*
+ * This timeout is only for retrieving the separate Netlify page.
+ * Moodle document responses are streamed without a Worker timeout.
+ */
+async function fetchPageWithTimeout(resource, options, timeoutMs) {
+  const controller = new AbortController();
+  let timer;
+
+  const pagePromise = fetch(resource, {
     ...options,
     signal: controller.signal
   }).then(async (response) => {
@@ -127,15 +200,24 @@ async function fetchWithTimeout(resource, options, timeoutMs) {
   const timeoutPromise = new Promise((_, reject) => {
     timer = setTimeout(() => {
       controller.abort();
-      reject(new Error("Request timed out"));
+      reject(new Error("Maintenance page request timed out"));
     }, timeoutMs);
   });
 
   try {
-    return await Promise.race([fetchPromise, timeoutPromise]);
+    return await Promise.race([pagePromise, timeoutPromise]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function healthCheckResponse(url) {
+  const originAvailable = await probeOrigin(url);
+
+  return Response.json(
+    { originAvailable },
+    { headers: { "Cache-Control": "no-store" } }
+  );
 }
 
 async function maintenanceResponse(
@@ -143,7 +225,7 @@ async function maintenanceResponse(
   status = 503
 ) {
   try {
-    const page = await fetchWithTimeout(
+    const page = await fetchPageWithTimeout(
       pageUrl,
       {
         headers: { Accept: "text/html" },
@@ -156,8 +238,8 @@ async function maintenanceResponse(
     );
 
     if (page.ok) {
-      // Remove Netlify's injected HUD script, which otherwise resolves
-      // against the Moodle hostname and can leave a request pending.
+      // Remove Netlify's injected HUD script. Its relative URL would otherwise
+      // resolve on the Moodle hostname and cause a 522 request.
       const html = (await page.text()).replace(
         /<script\b[^>]*\bsrc=["']\/\.netlify\/scripts\/hud(?:\?[^"']*)?["'][^>]*>\s*<\/script\s*>/gi,
         ""
@@ -209,44 +291,60 @@ export default {
       return maintenanceResponse(THANK_YOU_URL, 200);
     }
 
+    // The preloader health request must be handled before the non-document bypass.
+    if (url.searchParams.get(HEALTH_CHECK_PARAMETER) === "1") {
+      url.searchParams.delete(HEALTH_CHECK_PARAMETER);
+      return healthCheckResponse(url);
+    }
+
     /*
-     * Moodle imports, uploads, POSTs, AJAX, web services, quiz access
-     * changes, assets, and downloads pass through without this timeout.
+     * Moodle POSTs, imports, uploads, AJAX, web services, assets,
+     * and downloads pass through unchanged.
      */
     if (!isDocumentRequest(request)) {
       return fetch(request);
     }
 
-    const hasShownPreloader =
+    const hasPreloaderMarker =
       url.searchParams.get(PRELOAD_PARAMETER) === "1";
 
-    const hasSeenPreloaderThisSession =
+    const hasSeenPreloader =
       hasCookie(request, PRELOADER_SESSION_COOKIE);
-
-    if (!hasShownPreloader && !hasSeenPreloaderThisSession) {
-      return preloaderResponse(url);
-    }
 
     const showMaintenance =
       url.searchParams.get(MAINTENANCE_PARAMETER) === "1";
-
-    // Worker-only parameters must not reach Moodle.
-    url.searchParams.delete(PRELOAD_PARAMETER);
-    url.searchParams.delete(MAINTENANCE_PARAMETER);
 
     if (showMaintenance) {
       return maintenanceResponse();
     }
 
+    // Show the preloader once per browser session.
+    if (!hasPreloaderMarker && !hasSeenPreloader) {
+      return preloaderResponse(url);
+    }
+
+    // Remove Worker-only parameters before forwarding to Moodle.
+    url.searchParams.delete(PRELOAD_PARAMETER);
+    url.searchParams.delete(MAINTENANCE_PARAMETER);
+
+    /*
+     * On later document navigations, probe the server first as well.
+     * A reachable server's actual Moodle response is then streamed without
+     * a timeout, so slow live pages are not replaced by maintenance.
+     */
+    if (!hasPreloaderMarker) {
+      const originAvailable = await probeOrigin(url);
+
+      if (!originAvailable) {
+        return maintenanceResponse();
+      }
+    }
+
     try {
-      // One Moodle request for this document navigation.
-      const originResponse = await fetchWithTimeout(
-        new Request(url, request),
-        {},
-        ORIGIN_TIMEOUT_MS
-      );
+      const originResponse = await fetch(new Request(url, request));
 
       if (ORIGIN_ERROR_STATUSES.has(originResponse.status)) {
+        originResponse.body?.cancel();
         return maintenanceResponse();
       }
 
